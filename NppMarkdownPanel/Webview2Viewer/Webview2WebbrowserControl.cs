@@ -192,11 +192,11 @@ namespace Webview2Viewer
 
             if (!String.IsNullOrEmpty(currentDocumentPath) && scrollYForFilename.ContainsKey(currentDocumentPath) && scrollYForFilename[currentDocumentPath] > 0)
             {
-                ExecuteWebviewAction(new Action(async () =>
+                ExecuteWebviewScript(async () =>
                 {
                     await webView.ExecuteScriptAsync("window.scrollBy(0, " + scrollYForFilename[currentDocumentPath] + " )");
-                    if (RenderingDoneAction != null) RenderingDoneAction();
-                }));
+                    RenderingDoneAction?.Invoke();
+                });
             }
 
             if (e.IsSuccess)
@@ -207,7 +207,7 @@ namespace Webview2Viewer
                 // scripts would be able to drive the host via postMessage.
                 if (WebBridgeEnabled)
                 {
-                    ExecuteWebviewAction(new Action(async () =>
+                    ExecuteWebviewScript(async () =>
                     {
                         // inject JS to listen to the "Scrollend"/"Scroll" events
                         // (bidirectional sync): anchor topology cache (W3) built
@@ -296,17 +296,17 @@ namespace Webview2Viewer
                                 })();
                             ";
                         await webView.ExecuteScriptAsync(jsScript);
-                    }));
+                    });
 
-                    ExecuteWebviewAction(new Action(async () =>
+                    ExecuteWebviewScript(async () =>
                     {
                         await webView.ExecuteScriptAsync(checkboxToggleScript);
-                    }));
+                    });
 
-                    ExecuteWebviewAction(new Action(async () =>
+                    ExecuteWebviewScript(async () =>
                     {
                         await webView.ExecuteScriptAsync(radioToggleScript);
-                    }));
+                    });
                 }
 
                 blockScrollUpdates = false;
@@ -406,21 +406,27 @@ namespace Webview2Viewer
         {
             if (!IsInitialized()) return;
             if (lineNo <= 0) lineNo = 0;
-            ExecuteWebviewAction(new Action(async () =>
+            ExecuteWebviewScript(async () =>
             {
                 await webView.ExecuteScriptAsync(string.Format(scrollScript, lineNo, scrollToEnd ? "true" : "false"));
-            }));
+            });
         }
 
         public void SetContent(string content, string body, string style, string currentDocumentPath)
         {
             if (!IsInitialized()) return;
 
-            var currentPath = Path.GetDirectoryName(currentDocumentPath);
-            var replaceFileMapping = "file:///" + currentPath.Replace('\\', '/');
-
-            content = content.Replace(replaceFileMapping, virtualHostProtocol + virtualHostName);
-            body = body.Replace(replaceFileMapping, virtualHostProtocol + virtualHostName);
+            // 未命名文档没有路径：Path.GetDirectoryName(null) 返回 null，
+            // 直接 Replace 会抛 NRE 并让预览停在旧内容上。
+            var currentPath = string.IsNullOrEmpty(currentDocumentPath)
+                ? null
+                : Path.GetDirectoryName(currentDocumentPath);
+            if (!string.IsNullOrEmpty(currentPath))
+            {
+                var replaceFileMapping = "file:///" + currentPath.Replace('\\', '/');
+                content = content.Replace(replaceFileMapping, virtualHostProtocol + virtualHostName);
+                body = body.Replace(replaceFileMapping, virtualHostProtocol + virtualHostName);
+            }
 
             var fullReload = false;
             if (forceFullReload)
@@ -430,13 +436,16 @@ namespace Webview2Viewer
             }
             if (this.currentDocumentPath != currentDocumentPath)
             {
-                ExecuteWebviewAction(new Action(() =>
+                if (!string.IsNullOrEmpty(currentPath))
                 {
-                    // DenyCors (v1.2.7): non-CORS loads (<img>, <script>, CSS)
-                    // keep working, but scripts on the page can no longer
-                    // fetch()/XHR arbitrary files out of the mapped folder.
-                    webView.CoreWebView2.SetVirtualHostNameToFolderMapping(virtualHostName, currentPath, CoreWebView2HostResourceAccessKind.DenyCors);
-                }));
+                    ExecuteWebviewAction(new Action(() =>
+                    {
+                        // DenyCors (v1.2.7): non-CORS loads (<img>, <script>, CSS)
+                        // keep working, but scripts on the page can no longer
+                        // fetch()/XHR arbitrary files out of the mapped folder.
+                        webView.CoreWebView2.SetVirtualHostNameToFolderMapping(virtualHostName, currentPath, CoreWebView2HostResourceAccessKind.DenyCors);
+                    }));
+                }
                 this.currentDocumentPath = currentDocumentPath;
                 fullReload = true;
             }
@@ -457,7 +466,7 @@ namespace Webview2Viewer
                 if (currentBody != body)
                 {
                     currentBody = body;
-                    ExecuteWebviewAction(new Action(async () =>
+                    ExecuteWebviewScript(async () =>
                     {
                         await webView.ExecuteScriptAsync(
                             "(function(){var om=document.getElementById('outline-main');if(om){om.innerHTML='" + HttpUtility.JavaScriptStringEncode(currentBody) + "';if(window.buildOutline)window.buildOutline();}else{document.body.innerHTML='" + HttpUtility.JavaScriptStringEncode(currentBody) + "';}})();" +
@@ -475,12 +484,12 @@ namespace Webview2Viewer
                             await webView.ExecuteScriptAsync(checkboxToggleScript);
                             await webView.ExecuteScriptAsync(radioToggleScript);
                         }
-                    }));
+                    });
                 }
                 if (currentStyle != style)
                 {
                     currentStyle = style;
-                    ExecuteWebviewAction(new Action(async () =>
+                    ExecuteWebviewScript(async () =>
                     {
                         // Replace the style element by its fixed id. The old
                         // lastElementChild removal relied on DOM ordering
@@ -491,7 +500,7 @@ namespace Webview2Viewer
                             "if (!style) { style = document.createElement('style'); style.id = 'md-preview-style'; style.type = 'text/css'; document.head.appendChild(style); }\n" +
                             "style.textContent = '" + HttpUtility.JavaScriptStringEncode(currentStyle) + "'; \n"
                             );
-                    }));
+                    });
                 }
             }
             else
@@ -585,11 +594,13 @@ namespace Webview2Viewer
                 // Link to a file next to the document: open it in Notepad++.
                 e.Cancel = true;
                 var currentPath = Path.GetDirectoryName(currentDocumentPath);
-                var localUri = navUri.Replace(virtualHostProtocol + virtualHostName, currentPath);
-                var fragmentPos = localUri.IndexOf('#');
-                if (fragmentPos >= 0) localUri = localUri.Substring(0, fragmentPos);
-                localUri = Uri.UnescapeDataString(localUri);
-                openLocalFileInNppAction(localUri);
+                if (!string.IsNullOrEmpty(currentPath) && openLocalFileInNppAction != null)
+                {
+                    var localUri = navUri.Replace(virtualHostProtocol + virtualHostName, currentPath);
+                    var fragmentPos = localUri.IndexOf('#');
+                    if (fragmentPos >= 0) localUri = localUri.Substring(0, fragmentPos);
+                    openLocalFileInNppAction(Uri.UnescapeDataString(localUri));
+                }
             }
             else if (navUri.StartsWith("http://" + tmpVirtualHostName + "/"))
             {
@@ -642,7 +653,37 @@ namespace Webview2Viewer
             }
             catch (Exception ex)
             {
+                ReportStatus("Preview error: " + ex.Message);
             }
+        }
+
+        private void ReportStatus(string message)
+        {
+            try
+            {
+                StatusTextChangedAction?.Invoke(message);
+            }
+            catch (Exception)
+            {
+                // 宿主可能正在关闭，错误上报不能再抛。
+            }
+        }
+
+        private void ExecuteWebviewScript(Func<Task> asyncAction)
+        {
+            // async void lambda 在 await 之后脱离上面的 try/catch；在此观察异常，
+            // 避免脚本失败导致宿主进程崩溃。
+            ExecuteWebviewAction(new Action(async () =>
+            {
+                try
+                {
+                    await asyncAction();
+                }
+                catch (Exception ex)
+                {
+                    ReportStatus("Preview script error: " + ex.Message);
+                }
+            }));
         }
 
         public bool IsInitialized()
@@ -669,6 +710,7 @@ namespace Webview2Viewer
                 string action = splittedParams[0];
                 if (action == "scrollEndUpdate" && !blockScrollUpdates)
                 {
+                    if (string.IsNullOrEmpty(currentDocumentPath)) return;
                     try
                     {
                         var scrolly = int.Parse(splittedParams[1].Split('.')[0]);
@@ -757,10 +799,10 @@ namespace Webview2Viewer
         public void ExportToPdf(string filePath)
         {
             if (!IsInitialized()) return;
-            ExecuteWebviewAction(new Action(async () =>
+            ExecuteWebviewScript(async () =>
             {
                 await webView.CoreWebView2.PrintToPdfAsync(filePath);
-            }));
+            });
         }
 
     }

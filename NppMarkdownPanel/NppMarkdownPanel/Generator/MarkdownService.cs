@@ -64,21 +64,26 @@ namespace NppMarkdownPanel.Generator
                 try
                 {
                     File.WriteAllText(inputTempfilename, input);
-                    System.Diagnostics.Process process = new System.Diagnostics.Process();
-                    System.Diagnostics.ProcessStartInfo startInfo = new System.Diagnostics.ProcessStartInfo();
-                    startInfo.FileName = commandFilename;
                     string argumentsWithResolvedPlaceholders = arguments;
                     argumentsWithResolvedPlaceholders = argumentsWithResolvedPlaceholders.Replace(INPUT_FILENAME_PLACEHOLDER, "\"" + inputTempfilename + "\"");
                     argumentsWithResolvedPlaceholders = argumentsWithResolvedPlaceholders.Replace(OUTPUT_FILENAME_PLACEHOLDER, "\"" + outputTempfilename + "\"");
-                    startInfo.Arguments = argumentsWithResolvedPlaceholders;
-                    startInfo.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
-                    process.StartInfo = startInfo;
-                    process.Start();
-                    // 挂起的外部处理器不得无限期阻塞渲染链: 有界等待, 超时强杀
-                    if (!process.WaitForExit(ExternalProcessorTimeoutMs))
+
+                    using (var process = new System.Diagnostics.Process())
                     {
-                        try { process.Kill(); } catch (Exception) { }
-                        throw new TimeoutException("Pre/Postprocessor did not exit within " + ExternalProcessorTimeoutMs + " ms and was terminated.");
+                        var startInfo = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = commandFilename,
+                            Arguments = argumentsWithResolvedPlaceholders,
+                            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                        };
+                        process.StartInfo = startInfo;
+                        process.Start();
+                        // 挂起的外部处理器不得无限期阻塞渲染链: 有界等待, 超时强杀
+                        if (!process.WaitForExit(ExternalProcessorTimeoutMs))
+                        {
+                            try { process.Kill(); } catch (Exception) { }
+                            throw new TimeoutException("Pre/Postprocessor did not exit within " + ExternalProcessorTimeoutMs + " ms and was terminated.");
+                        }
                     }
                     if (File.Exists(outputTempfilename))
                     {

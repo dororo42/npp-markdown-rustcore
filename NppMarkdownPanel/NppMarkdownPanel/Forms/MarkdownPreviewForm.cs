@@ -8,6 +8,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -135,6 +136,7 @@ OUTLINE_SCRIPT_PLACEHOLDER
         const string MSG_NO_SUPPORTED_FILE_EXT = "<h3>The current file <u>{0}</u> has no valid Markdown file extension.</h3><div>Valid file extensions:{1}</div>";
 
         private Task<RenderResult> renderTask;
+        private CancellationTokenSource renderCts;
         private int renderGeneration;
 
         private string htmlContentForExport;
@@ -300,7 +302,7 @@ OUTLINE_SCRIPT_PLACEHOLDER
             webbrowserControl.PreviewScrollAction = previewScrollHandler;
         }
 
-        private RenderResult RenderHtmlInternal(string currentText, string filepath)
+        private RenderResult RenderHtmlInternal(string currentText, string filepath, CancellationToken cancellationToken)
         {
             // v4.0 fork: 将暗色模式 + 预览主题同步给 Rust 渲染核心（syntect
             // 高亮主题随渲染切换）。主题 class 走 FFI bits 7-9（0 = 旧行为）。
@@ -317,8 +319,9 @@ OUTLINE_SCRIPT_PLACEHOLDER
             var defaultBodyStyle = "";
             var markdownStyleContent = GetCssContent();
             var htmlTemplate = settings.ShowOutline ? OUTLINE_HTML_BASE : DEFAULT_HTML_BASE;
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (!IsValidFileExtension(currentFilePath))
+            if (!IsValidFileExtension(filepath))
             {
                 var invalidExtensionMessageBody = string.Format(MSG_NO_SUPPORTED_FILE_EXT, Path.GetFileName(filepath), settings.SupportedFileExt);
                 var invalidExtensionMessage = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, invalidExtensionMessageBody);
@@ -345,9 +348,11 @@ OUTLINE_SCRIPT_PLACEHOLDER
             }
 
             var resultForBrowser = markdownService.ConvertToHtml(currentText, filepath, true);
+            cancellationToken.ThrowIfCancellationRequested();
             // 导出版惰性渲染: 仅在配置了 HtmlFileName 自动落盘时才随预览一起计算,
             // 保存/复制路径按需生成 —— 每次渲染成本减半。
             var resultForExport = exportNeeded ? markdownService.ConvertToHtml(currentText, null, false) : null;
+            cancellationToken.ThrowIfCancellationRequested();
 
             var markdownHtmlBrowser = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForBrowser);
             var markdownHtmlFileExport = exportNeeded ? string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForExport) : null;
@@ -523,10 +528,16 @@ OUTLINE_SCRIPT_PLACEHOLDER
                 webbrowserControl.PrepareContentUpdate(preserveVerticalScrollPosition);
 
                 var context = TaskScheduler.FromCurrentSynchronizationContext();
-                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath));
+                // 取消上一次渲染: 快速输入时不再并行跑多次转换。
+                renderCts?.Cancel();
+                renderCts = new CancellationTokenSource();
+                var token = renderCts.Token;
+                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath, token), token);
                 renderTask.ContinueWith((renderedText) =>
                 {
                     if (cleanupStarted || myGeneration != renderGeneration)
+                        return;
+                    if (renderedText.IsCanceled)
                         return;
                     try
                     {
@@ -567,10 +578,18 @@ OUTLINE_SCRIPT_PLACEHOLDER
                         }
                         webbrowserControl.SetZoomLevel(settings.ZoomLevel);
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
                         // continuation 自身绝不允许再抛出: 否则异常会静默吞掉
-                        // 本次及后续所有预览更新
+                        // 本次及后续所有预览更新。显示错误卡片告知用户。
+                        try
+                        {
+                            ShowRenderErrorCard(ex.Message);
+                        }
+                        catch (Exception)
+                        {
+                            // 渲染引擎本身不可用时无法再恢复
+                        }
                     }
                 }, context);
                 renderTask.Start();
@@ -597,9 +616,10 @@ OUTLINE_SCRIPT_PLACEHOLDER
                        "<h3 style=\"margin:0 0 8px 0;color:#a94442;font-size:15px;\">Markdown render error</h3>" +
                        "<pre style=\"white-space:pre-wrap;margin:0;font-family:Consolas,'Courier New',monospace;" +
                        "font-size:12px;color:#666;\">" + encoded + "</pre></div>";
-            var doc = "<!DOCTYPE html><html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">" +
-                      "<style type=\"text/css\" id=\"md-preview-style\">" + cardStyle + "</style>" +
-                      "</head><body class=\"markdown-body\">" + body + "</body></html>";
+            // 复用常规页面模板, 保留 mermaid 脚本: 下一次成功渲染走增量路径
+            // 时图表仍能恢复, 不会因错误卡片缺少脚本而静默失效。
+            var doc = string.Format(DEFAULT_HTML_BASE, "Markdown render error", cardStyle, "", body);
+            htmlContentForExport = doc;
             // 错误卡片是插件自身内容, 桥恢复开启 (外部 HTML 页可能仍在加载中,
             // 门控使它们的 postMessage 全部被忽略)。
             webbrowserControl.WebBridgeEnabled = true;
@@ -617,8 +637,10 @@ OUTLINE_SCRIPT_PLACEHOLDER
             Bitmap bm = webbrowserControl.MakeScreenshot();
             if (bm != null)
             {
+                var previous = pictureBoxScreenshot.Image;
                 pictureBoxScreenshot.Image = bm;
                 pictureBoxScreenshot.Visible = true;
+                previous?.Dispose();
             }
 
         }
@@ -1062,6 +1084,9 @@ OUTLINE_SCRIPT_PLACEHOLDER
         public void Cleanup()
         {
             cleanupStarted = true;
+            renderCts?.Cancel();
+            renderCts?.Dispose();
+            renderCts = null;
             if (renderTask != null)
             {
                 try
